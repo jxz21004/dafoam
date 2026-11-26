@@ -91,6 +91,9 @@ label DAHisaFoam::solveHybrid()
     uniformDimensionedScalarField hybridInitialCFL(
         IOobject("hybridInitialCFL",time.timeName(),meshPtr_(),IOobject::NO_READ,IOobject::NO_WRITE),
         dimensionedScalar("initialCFL",dimless,initialCFL));
+    IOdictionary nativeMonitor(IOobject("nativeCFLMonitor",time.timeName(),meshPtr_(),
+        IOobject::NO_READ,IOobject::NO_WRITE));
+    const bool nativeCFL=cfg.lookupOrDefault<bool>("nativePTCCFL",false);
     bool colored=false;
     auto pcMatrix=[&](){Quiet q(!detailed);residual(z);if(!colored){runColoring();colored=true;}Mat m;hisaNK::check(MatCreate(PETSC_COMM_WORLD,&m));calcdRdWT(1,m);hisaNK::check(MatTranspose(m,MAT_INPLACE_MATRIX,&m));return m;};
     std::unique_ptr<hisaNK::Solver> nk(new hisaNK::Solver(opts,weights,residual,admissible,pcMatrix));
@@ -110,14 +113,31 @@ label DAHisaFoam::solveHybrid()
         const bool converged=(ab<=absTol || rel<=finalTol) && iter-solveStartIteration >= minimumNewIterations;
         if(iter%interval==0||converged||iter>=maxOuter) {
             Info<<"Hybrid "<<iter<<' '<<stage;
-            if(show("relative")) Info<<" relative "<<rel;
-            if(show("absolute")) Info<<" absolute "<<ab;
+            Info<<" relative "<<rel<<" absolute "<<ab;
+            if(nativeCFL && stage=="PTC") {
+                if(lastSolveStage=="PTC" && nativeMonitor.lookupOrDefault<label>("timeIndex",-1)==time.timeIndex())
+                    Info<<" cflResidual "<<nativeMonitor.get<scalar>("current")
+                        <<" cflReference "<<nativeMonitor.get<scalar>("reference");
+                else Info<<" cflResidual n/a";
+            }
             if(show("blocks")) Info<<" blockRMS "<<values;
             if(show("combined")) Info<<" combined "<<rel;
             if(show("cfl")) {
                 if(stage=="PTC") {
-                    if(meshPtr_->foundObject<uniformDimensionedScalarField>("pseudoCoNum"))
-                        Info<<" CFL "<<meshPtr_->lookupObject<uniformDimensionedScalarField>("pseudoCoNum").value();
+                    const auto* cfl = meshPtr_->cfindObject<uniformDimensionedScalarField>("pseudoCoNum");
+                    if(cfl) Info<<" CFL "<<cfl->value();
+                    if(lastSolveStage=="PTC"
+                        && meshPtr_->foundObject<IOdictionary>("hisaCFLPlateauState")) {
+                        const auto& history=meshPtr_->lookupObject<IOdictionary>("hisaCFLPlateauState");
+                        if(history.lookupOrDefault<label>("lastIndex",-1)==time.timeIndex()) {
+                            Info<<" plateauIntegral "<<history.get<scalar>("integral");
+                            const scalar target = history.get<scalar>("targetCFL");
+                            if(cfl && mag(target-cfl->value())>SMALL*max(scalar(1), mag(cfl->value())))
+                                Info<<" targetCFL "<<target;
+                            if(history.found("lastDecay"))
+                                Info<<" plateauDecay "<<history.get<scalar>("lastDecay");
+                        }
+                    }
                     if(meshPtr_->foundObject<volScalarField>("pseudoCoField")) {
                         const scalarField& co=meshPtr_->lookupObject<volScalarField>("pseudoCoField").primitiveField();
                         Info<<" localCFL[min,max] "<<gMin(co)<<' '<<gMax(co);
@@ -144,7 +164,13 @@ label DAHisaFoam::solveHybrid()
             Info<<endl;
         }
         if(converged){status="converged";break;}if(iter>=maxOuter){status="maxIterations";break;}bool running;{Quiet q(!detailed);running=time.run();}if(!running){status="endTime";break;}
-        if(stage=="NK"&&(rel>switchTol||ptcCount<ptcMin)){Info<<"Hybrid NK -> PTC: threshold or minimum PTC requirement"<<endl;stage="PTC";recovery=0;nk->restart();}
+        if(stage=="NK"&&(rel>switchTol||ptcCount<ptcMin)){
+            Info<<"Hybrid NK -> PTC: ";
+            if(rel>switchTol) Info<<"relative residual "<<rel<<" exceeded nkSwitchTol "<<switchTol;
+            else Info<<"minimum PTC requirement";
+            Info<<endl;
+            stage="PTC";recovery=0;nk->restart();
+        }
         if(stage=="PTC"&&rel<=switchTol&&ptcCount>=ptcMin&&recovery>=recoveryMin){Info<<"Hybrid PTC -> NK: switch threshold reached"<<endl;stage="NK";nk->restart();}
         {Quiet q(!detailed);solver.preTimeIncrement();time++;}
         ++iter;
@@ -152,7 +178,13 @@ label DAHisaFoam::solveHybrid()
         if(stage=="NK"){
             ++nkCount;linear=nk->step(z);r=residual(z);
             if(linear.retries) Info<<"Hybrid NK PC rebuilt after linear stagnation: firstLinRel "<<linear.firstLinear<<" retryLinRel "<<linear.linear<<" totalKSP "<<linear.iterations<<endl;
-            if(linear.stagnated) Info<<"Hybrid NK linear solve still stagnant after rebuild; restoring base state and returning to PTC"<<endl;
+            if(linear.stagnated){
+                Info<<"Hybrid NK linear solve still stagnant after rebuild; ";
+                if(linear.accepted) Info<<"accepted nonlinear trial at alpha "<<linear.alpha
+                    <<(linear.minimumStep?" (minimum step)":" (sufficient decrease)");
+                else Info<<"restored base state and returning to PTC";
+                Info<<endl;
+            }
             if(!linear.accepted){Info<<"Hybrid NK -> PTC: rejected update, KSP reason "<<linear.reason<<endl;stage="PTC";recovery=0;nk->restart();}
         }else{
             {Quiet q(!detailed);solver.beginTimeStep();if(!solver.solnControl().loop())FatalErrorInFunction<<"PTC stopped before hybrid controller"<<exit(FatalError);solver.outerIteration();daTurbulenceModelPtr_->correct(detailed);}
