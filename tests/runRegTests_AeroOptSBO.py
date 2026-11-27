@@ -125,7 +125,7 @@ class Top(Multipoint):
         self.mphys_add_scenario("cruise", ScenarioAerodynamic(aero_builder=dafoam_builder))
 
         self.connect(
-            "mesh.x_aero0",
+            f"mesh.{MPhysVariables.Aerodynamics.Surface.Mesh.COORDINATES}",
             "geometry.x_aero0_geometry_input",
         )
         self.connect(

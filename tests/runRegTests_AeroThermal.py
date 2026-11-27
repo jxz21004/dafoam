@@ -201,21 +201,21 @@ class Top(Multipoint):
         )
 
         self.connect(
-            "mesh_aero.x_aero0",
-            "geometry_aero.x_aero0_geometry_input",
+            f"mesh_aero.{MPhysVariables.Aerodynamics.Surface.Mesh.COORDINATES}",
+            f"geometry_aero.{MPhysVariables.Aerodynamics.Surface.Geometry.COORDINATES_INPUT}",
         )
         self.connect(
-            "geometry_aero.x_aero0_geometry_output",
-            "scenario.x_aero",
+            f"geometry_aero.{MPhysVariables.Aerodynamics.Surface.Geometry.COORDINATES_OUTPUT}",
+            f"scenario.{MPhysVariables.Aerodynamics.Surface.COORDINATES}",
         )
 
         self.connect(
-            "mesh_thermal.x_thermal0_mesh",
-            "geometry_thermal.x_thermal0_geometry_input",
+            f"mesh_thermal.{MPhysVariables.Thermal.Mesh.COORDINATES}",
+            f"geometry_thermal.{MPhysVariables.Thermal.Geometry.COORDINATES_INPUT}",
         )
         self.connect(
-            "geometry_thermal.x_thermal0_geometry_output",
-            "scenario.x_thermal0",
+            f"geometry_thermal.{MPhysVariables.Thermal.Geometry.COORDINATES_OUTPUT}",
+            f"scenario.{MPhysVariables.Thermal.COORDINATES}",
         )
         self.add_subsystem("PL", om.ExecComp("val=PL1-PL2"))
 
