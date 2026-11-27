@@ -187,7 +187,17 @@ label DAHisaFoam::solveHybrid()
             }
             if(!linear.accepted){Info<<"Hybrid NK -> PTC: rejected update, KSP reason "<<linear.reason<<endl;stage="PTC";recovery=0;nk->restart();}
         }else{
-            {Quiet q(!detailed);solver.beginTimeStep();if(!solver.solnControl().loop())FatalErrorInFunction<<"PTC stopped before hybrid controller"<<exit(FatalError);solver.outerIteration();daTurbulenceModelPtr_->correct(detailed);}
+            {
+                Quiet q(!detailed);
+                solver.beginTimeStep();
+                if(!solver.solnControl().loop())
+                    FatalErrorInFunction<<"PTC stopped before hybrid controller"<<exit(FatalError);
+                solver.outerIteration();
+                // Use the same derived fields and boundary fluxes for the
+                // segregated SA update and the hybrid steady residual.
+                this->updateStateBoundaryConditions();
+                daTurbulenceModelPtr_->correct(detailed);
+            }
             z=state();r=residual(z);++recovery;++ptcCount;
         }
         {Quiet q(!detailed);calcAllFunctions(detailed);}
