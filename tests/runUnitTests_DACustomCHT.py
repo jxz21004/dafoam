@@ -185,7 +185,7 @@ class Top(Multipoint):
         )
 
         self.connect(
-            "mesh_aero.x_aero0",
+            f"mesh_aero.{MPhysVariables.Aerodynamics.Surface.Mesh.COORDINATES}",
             "geometry_aero.x_aero0_geometry_input",
         )
         self.connect(

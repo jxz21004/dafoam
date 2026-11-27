@@ -188,12 +188,12 @@ class Top(Multipoint):
         )
 
         self.connect(
-            "geometry.x_aero0_geometry_output",
-            "cruise.x_aero0",
+            f"geometry.{MPhysVariables.Aerodynamics.Surface.Geometry.COORDINATES_OUTPUT}",
+            f"cruise.{MPhysVariables.Aerodynamics.Surface.COORDINATES_INITIAL}",
         )
         self.connect(
-            "geometry.x_struct0_geometry_output",
-            "cruise.x_struct0",
+            f"geometry.{MPhysVariables.Structures.Geometry.COORDINATES_OUTPUT}",
+            f"cruise.{MPhysVariables.Structures.COORDINATES}",
         )
 
         # add the structural thickness DVs
@@ -202,12 +202,12 @@ class Top(Multipoint):
         self.connect("dv_struct", "cruise.dv_struct")
 
         self.connect(
-            "mesh_aero.x_aero0",
-            "geometry.x_aero0_geometry_input",
+            f"mesh_aero.{MPhysVariables.Aerodynamics.Surface.Mesh.COORDINATES}",
+            f"geometry.{MPhysVariables.Aerodynamics.Surface.Geometry.COORDINATES_INPUT}",
         )
         self.connect(
-            "mesh_struct.x_struct0_mesh",
-            "geometry.x_struct0_geometry_input",
+            f"mesh_struct.{MPhysVariables.Structures.Mesh.COORDINATES}",
+            f"geometry.{MPhysVariables.Structures.Geometry.COORDINATES_INPUT}",
         )
 
     def configure(self):

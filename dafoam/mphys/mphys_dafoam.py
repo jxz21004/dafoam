@@ -3,6 +3,7 @@ from openmdao.api import Group, ImplicitComponent, ExplicitComponent, AnalysisEr
 import openmdao.api as om
 from dafoam import PYDAFOAM
 from idwarp import USMesh
+from mphys import MPhysVariables
 from mphys.core import Builder
 import petsc4py
 from petsc4py import PETSc
@@ -17,9 +18,9 @@ def _get_mphys_dafoam_var_name(discipline, mode):
     """Return the DAFoam MPhys variable name for a discipline/mode pair."""
     if mode == "surfCoord":
         if discipline == "aero":
-            return "x_aero"
+            return MPhysVariables.Aerodynamics.Surface.COORDINATES
         if discipline == "thermal":
-            return "x_thermal0"
+            return MPhysVariables.Thermal.COORDINATES
         return "x_%s" % discipline
 
     if mode == "volCoord":
@@ -188,7 +189,7 @@ class DAFoamGroup(Group):
 
         if self.struct_coupling:
             # Use the official mphys aerodynamic loads output name.
-            self.loadsName = "f_aero"
+            self.loadsName = MPhysVariables.Aerodynamics.Surface.LOADS
             self.add_subsystem(
                 "force",
                 DAFoamForces(solver=self.DASolver),
@@ -668,18 +669,25 @@ class DAFoamMesh(ExplicitComponent):
         coord_size = self.x_a0.size
         # Use the official mphys mesh-coordinate output name for this discipline.
         if self.discipline == "aero":
-            self.x_a0_name = "x_aero0"
+            self.x_a0_name = MPhysVariables.Aerodynamics.Surface.Mesh.COORDINATES
         elif self.discipline == "thermal":
-            self.x_a0_name = "x_thermal0_mesh"
+            self.x_a0_name = MPhysVariables.Thermal.Mesh.COORDINATES
         else:
             self.x_a0_name = "x_%s0_mesh" % self.discipline
-        self.add_output(
-            self.x_a0_name,
-            distributed=True,
-            shape=coord_size,
-            desc="initial aerodynamic surface node coordinates",
-            tags=["mphys_coordinates"],
-        )
+        # Keep explicit connections from older DAFoam scripts working. Only
+        # the canonical output participates in MPhys coordinate promotion.
+        self._coordinate_output_names = (self.x_a0_name,)
+        if self.discipline == "aero":
+            self._coordinate_output_names += (MPhysVariables.Aerodynamics.Surface.COORDINATES_INITIAL,)
+
+        for name in self._coordinate_output_names:
+            self.add_output(
+                name,
+                distributed=True,
+                shape=coord_size,
+                desc="initial surface node coordinates",
+                tags=["mphys_coordinates"] if name == self.x_a0_name else [],
+            )
 
     def mphys_add_coordinate_input(self):
         self.add_input(
@@ -705,13 +713,10 @@ class DAFoamMesh(ExplicitComponent):
         return self.DASolver._getSurfaceSize(groupName)
 
     def compute(self, inputs, outputs):
-        # just assign the surface mesh coordinates
-        if "x_%s0_points" % self.discipline in inputs:
-            # Write deformed surface coordinates to the official mphys mesh output name.
-            outputs[self.x_a0_name] = inputs["x_%s0_points" % self.discipline]
-        else:
-            # Write baseline surface coordinates to the official mphys mesh output name.
-            outputs[self.x_a0_name] = self.x_a0
+        input_name = "x_%s0_points" % self.discipline
+        coords = inputs[input_name] if input_name in inputs else self.x_a0
+        for name in self._coordinate_output_names:
+            outputs[name] = coords
 
     def compute_jacvec_product(self, inputs, d_inputs, d_outputs, mode):
         # we do not support forward mode AD
@@ -724,10 +729,11 @@ class DAFoamMesh(ExplicitComponent):
             )
             return
 
-        # just assign the matrix-vector product
-        if "x_%s0_points" % self.discipline in d_inputs:
-            # Propagate derivatives through the official mphys mesh output name.
-            d_inputs["x_%s0_points" % self.discipline] += d_outputs[self.x_a0_name]
+        input_name = "x_%s0_points" % self.discipline
+        if input_name in d_inputs:
+            for name in self._coordinate_output_names:
+                if name in d_outputs:
+                    d_inputs[input_name] += d_outputs[name]
 
 
 class DAFoamFunctions(ExplicitComponent):
@@ -1016,10 +1022,11 @@ class DAFoamFaceCoords(ExplicitComponent):
         self.DASolver = self.options["solver"]
         self.discipline = self.DASolver.getOption("discipline")
         self.volCoordName = _get_mphys_dafoam_var_name(self.discipline, "volCoord")
+        # MELD thermal uses these names for the coupling face centers.
         if self.discipline == "aero":
-            self.surfCoordName = "x_aero0"
+            self.surfCoordName = MPhysVariables.Aerodynamics.Surface.COORDINATES_INITIAL
         elif self.discipline == "thermal":
-            self.surfCoordName = "x_thermal0_mesh"
+            self.surfCoordName = MPhysVariables.Thermal.Mesh.COORDINATES
         else:
             raise AnalysisError(
                 "DAFoamFaceCoords only supports 'aero' or 'thermal' discipline, got '%s'" % self.discipline
@@ -1074,7 +1081,7 @@ class DAFoamForces(ExplicitComponent):
 
         self.discipline = self.DASolver.getOption("discipline")
         # Use the official mphys aerodynamic loads output name inside the force component.
-        self.loadsName = "f_aero"
+        self.loadsName = MPhysVariables.Aerodynamics.Surface.LOADS
 
         self.stateName = _get_mphys_dafoam_var_name(self.discipline, "state")
         self.volCoordName = _get_mphys_dafoam_var_name(self.discipline, "volCoord")
