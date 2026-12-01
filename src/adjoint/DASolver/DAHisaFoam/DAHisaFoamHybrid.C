@@ -3,6 +3,7 @@
 #include "IOdictionary.H"
 #include "uniformDimensionedFields.H"
 #include <iostream>
+#include <limits>
 #include <streambuf>
 #include <memory>
 namespace {
@@ -20,7 +21,10 @@ label DAHisaFoam::solveHybrid()
     FatalErrorInFunction<<"Hybrid primal must run through the native solver, not the reverse AD instance"<<exit(FatalError);
     return 1;
 #else
-    const dictionary cfg=meshPtr_->solutionDict().subDict("hisaHybrid");
+    const dictionary& daOptions = daOptionPtr_->getAllOptions();
+    const word scenario = daOptions.get<word>("hisaHybridScenario");
+    dictionary cfg(meshPtr_->solutionDict().subDict("hisaHybrid"));
+    cfg.merge(daOptions.subDict("hisaHybridScenarios").subOrEmptyDict(scenario));
     solverModule& solver=hisaSolverPtr_(); Time& time=runTimePtr_();
     if(!solver.steadyState() || daOptionPtr_->getOption<word>("adjStateOrdering")!="state")
         FatalErrorInFunction<<"Hybrid requires steady state and adjStateOrdering=state"<<exit(FatalError);
@@ -34,6 +38,12 @@ label DAHisaFoam::solveHybrid()
     const double switchTol=cfg.lookupOrDefault<scalar>("nkSwitchTol",1e-6);
     const double finalTol=cfg.lookupOrDefault<scalar>("steadyRelTol",1e-8);
     const double absTol=cfg.lookupOrDefault<scalar>("steadyAbsTol",1e-14);
+    const double callTol = cfg.lookupOrDefault<scalar>("steadyCallRelTol", 0);
+    if (!std::isfinite(callTol) || callTol < 0 || callTol >= 1)
+        FatalErrorInFunction << "steadyCallRelTol must be in [0, 1)" << exit(FatalError);
+    const bool useCallTol = callTol > 0;
+    const bool coupledCall = useCallTol && daOptions.get<bool>("hisaHybridCoupling");
+    if (coupledCall) time.setTime(0.0, 0);
     wordList monitors;
     if(cfg.found("monitors")) cfg.lookup("monitors")>>monitors;
     else {monitors.setSize(6);monitors[0]="relative";monitors[1]="absolute";monitors[2]="ksp";monitors[3]="linear";monitors[4]="alpha";monitors[5]="cfl";}
@@ -61,21 +71,78 @@ label DAHisaFoam::solveHybrid()
     auto admissible=[&](const hisaNK::Array&z){int ok=1,global=0;for(label i=0;i<ns;++i)if(!std::isfinite(z[i])||(i>=3*nc&&i<5*nc&&z[i]<=0)||(i>=5*nc&&z[i]<0))ok=0;MPI_Allreduce(&ok,&global,1,MPI_INT,MPI_MIN,PETSC_COMM_WORLD);return global!=0;};
     auto norms=[&](const hisaNK::Array&r){double sum[4]={0,0,0,0},total[4];for(label i=0;i<ns;++i)sum[block(i)]+=r[i]*r[i];MPI_Allreduce(sum,total,4,MPI_DOUBLE,MPI_SUM,PETSC_COMM_WORLD);scalarList result(4);label globalN=returnReduce(nc,sumOp<label>());forAll(result,i)result[i]=std::sqrt(total[i]/(globalN*(i==0?3:1)));return result;};
     hisaNK::Array z=state(),r=residual(z);scalarList initial=norms(r);
+    const label globalCells=returnReduce(nc,sumOp<label>());
     label iter=0,nkCount=0,recovery=recoveryMin;word stage="PTC";
     IOdictionary saved(IOobject("hisaHybridState",time.timeName(),"uniform",meshPtr_(),IOobject::READ_IF_PRESENT,IOobject::NO_WRITE,false));
-    bool reset=cfg.lookupOrDefault<bool>("resetBaseline",false);
-    if(saved.found("initialResidual")&&!reset){saved.lookup("initialResidual")>>initial;saved.lookup("stage")>>stage;iter=saved.get<label>("outerIteration");nkCount=saved.get<label>("nkIteration");recovery=saved.get<label>("recoverySteps");scalarList oldScales;saved.lookup("stateScales")>>oldScales;
-        if(oldScales!=scales||initial.size()!=4||saved.get<label>("globalCells")!=returnReduce(nc,sumOp<label>()))FatalErrorInFunction<<"Hybrid checkpoint incompatible with state scales or mesh size"<<exit(FatalError);
+    const bool reset = coupledCall || cfg.lookupOrDefault<bool>("resetBaseline", false);
+    const bool resume = saved.found("initialResidual") && !reset;
+    if(resume){saved.lookup("initialResidual")>>initial;saved.lookup("stage")>>stage;iter=saved.get<label>("outerIteration");nkCount=saved.get<label>("nkIteration");recovery=saved.get<label>("recoverySteps");scalarList oldScales;saved.lookup("stateScales")>>oldScales;
+        if(oldScales!=scales||initial.size()!=4||saved.get<label>("globalCells")!=globalCells)FatalErrorInFunction<<"Hybrid checkpoint incompatible with state scales or mesh size"<<exit(FatalError);
     }else if(time.value()!=0&&!reset)FatalErrorInFunction<<"Restart missing hisaHybridState. Supply a compatible checkpoint or explicitly resetBaseline."<<exit(FatalError);
     if(stage!="PTC"&&stage!="NK")FatalErrorInFunction<<"Invalid saved stage"<<exit(FatalError);
+
+    scalarList freestream;
+    bool resumeReference = false;
+    if (useCallTol)
+    {
+        // Evaluate a uniform field with the active scenario's mesh and boundary conditions.
+        const dictionary& ic = daOptions.subDict("primalInitCondition");
+        const scalarList velocity(ic.get<scalarList>("U"));
+        if (velocity.size() != 3)
+            FatalErrorInFunction << "primalInitCondition.U must contain three values" << exit(FatalError);
+        freestream = {velocity[0], velocity[1], velocity[2],
+                      ic.get<scalar>("p"), ic.get<scalar>("T"), ic.get<scalar>("nuTilda")};
+        if (resume && saved.found("referenceFreestream"))
+        {
+            if (saved.get<word>("scenario") != scenario
+                || saved.get<scalarList>("referenceFreestream") != freestream)
+            {
+                FatalErrorInFunction << "Hybrid checkpoint has a different scenario or freestream. "
+                    << "Use resetBaseline true to start a new solve." << exit(FatalError);
+            }
+            resumeReference = true;
+        }
+        else if (hybridReferences_.found(scenario)
+                 && hybridReferences_[scenario].freestream == freestream
+                 && hybridReferences_[scenario].scales == scales
+                 && hybridReferences_[scenario].globalCells == globalCells)
+        {
+            initial = hybridReferences_[scenario].residuals;
+        }
+        else
+        {
+            hisaNK::Array uniformState(ns);
+            forAll(uniformState, i)
+            {
+                const label b = block(i);
+                const label component = b == 0 ? i % 3 : b + 2;
+                uniformState[i] = freestream[component] / scales[b];
+            }
+            if (!admissible(uniformState))
+                FatalErrorInFunction << "Invalid uniform reference in primalInitCondition" << exit(FatalError);
+            initial = norms(residual(uniformState));
+            r = residual(z);
+        }
+        hybridReferences_.set(scenario, HybridReference{freestream, scales, initial, globalCells});
+    }
     forAll(initial,i)if(!std::isfinite(initial[i])||initial[i]<0)FatalErrorInFunction<<"Invalid initial residual"<<exit(FatalError);
     hisaNK::Array weights(ns);for(label i=0;i<ns;++i)weights[i]=1/std::max(double(initial[block(i)]),1e-30);
-    const label globalCells=returnReduce(nc,sumOp<label>());
+    auto scaledNorm = [&](const hisaNK::Array& residualVector)
+    {
+        hisaNK::Array scaled(residualVector);
+        forAll(scaled, i) scaled[i] *= weights[i];
+        return hisaNK::norm(scaled);
+    };
     double initialSquared=0;
     forAll(initial,i) {double a=initial[i]/std::max(double(initial[i]),1e-30);initialSquared+=globalCells*(i==0?3:1)*a*a;}
     double initialTotal=std::sqrt(initialSquared);
-    if(!reset && saved.found("initialTotalResidual")) initialTotal=saved.get<scalar>("initialTotalResidual");
+    if((resumeReference || (!useCallTol && !reset)) && saved.found("initialTotalResidual"))
+        initialTotal=saved.get<scalar>("initialTotalResidual");
     if(!std::isfinite(initialTotal)||initialTotal<0) FatalErrorInFunction<<"Invalid total residual baseline"<<exit(FatalError);
+    const double callStart = useCallTol
+        ? (resumeReference ? saved.get<scalar>("callStartResidual") : scaledNorm(r)) : 0;
+    if (!std::isfinite(callStart) || callStart < 0)
+        FatalErrorInFunction << "Invalid CFD call starting residual" << exit(FatalError);
     label ptcCount=iter-nkCount;
     if(ptcCount<0) FatalErrorInFunction<<"Invalid checkpoint iteration counts"<<exit(FatalError);
     const dictionary pseudo=meshPtr_->solutionDict().subDict("pseudoTime");
@@ -99,21 +166,57 @@ label DAHisaFoam::solveHybrid()
     std::unique_ptr<hisaNK::Solver> nk(new hisaNK::Solver(opts,weights,residual,admissible,pcMatrix));
     const label solveStartIteration = iter;
     const label minimumNewIterations = freestreamCorrected_ ? max(label(1),daOptionPtr_->getOption<label>("primalMinIters")) : 0;
-    auto persist=[&](const word&status){IOdictionary out(IOobject("hisaHybridState",time.timeName(),"uniform",meshPtr_(),IOobject::NO_READ,IOobject::NO_WRITE,false));out.add("initialResidual",initial);out.add("initialTotalResidual",initialTotal);out.add("initialCFL",initialCFL);out.add("ptcIteration",ptcCount);out.add("stateScales",scales);out.add("globalCells",returnReduce(nc,sumOp<label>()));out.add("outerIteration",iter);out.add("nkIteration",nkCount);out.add("stage",stage);out.add("recoverySteps",recovery);out.add("status",status);out.regIOobject::write();};
+    auto persist = [&](const word& status)
+    {
+        const unsigned int precision = IOstream::defaultPrecision();
+        if (useCallTol)
+            IOstream::defaultPrecision(std::max(precision, unsigned(std::numeric_limits<scalar>::max_digits10)));
+        IOdictionary out(IOobject("hisaHybridState", time.timeName(), "uniform", meshPtr_(),
+                                  IOobject::NO_READ, IOobject::NO_WRITE, false));
+        out.add("initialResidual", initial);
+        out.add("initialTotalResidual", initialTotal);
+        out.add("initialCFL", initialCFL);
+        out.add("ptcIteration", ptcCount);
+        out.add("stateScales", scales);
+        out.add("globalCells", globalCells);
+        out.add("outerIteration", iter);
+        out.add("nkIteration", nkCount);
+        out.add("stage", stage);
+        out.add("recoverySteps", recovery);
+        out.add("status", status);
+        if (useCallTol)
+        {
+            out.add("scenario", scenario);
+            out.add("referenceFreestream", freestream);
+            out.add("callStartResidual", callStart);
+        }
+        out.regIOobject::write();
+        if (useCallTol) IOstream::defaultPrecision(precision);
+    };
+    if (useCallTol)
+    {
+        Info << "Hybrid scenario " << scenario << " referenceResidual " << initialTotal
+            << " callStartResidual " << callStart << " referenceRelTol " << finalTol
+            << " callRelTol " << callTol << " absTol " << absTol << endl;
+    }
     Info<<"Hybrid initialResidual "<<initial<<" initialTotalResidual "<<initialTotal<<" cumulative iteration "<<iter<<" stage "<<stage<<endl;
     word status="maxIterations";hisaNK::Result linear;
+    word convergenceReason("none");
     word lastSolveStage("none");
     while(true){scalarList values=norms(r);
-        hisaNK::Array scaled=r;
-        for(label i=0;i<ns;++i) scaled[i]*=weights[i];
-        const double ab=hisaNK::norm(scaled);
+        const double ab = scaledNorm(r);
         const double rel=ab/std::max(initialTotal,1e-30);
+        const double callRel = useCallTol ? ab / std::max(callStart, 1e-30) : 0;
         if(!std::isfinite(ab)) FatalErrorInFunction<<"Nonfinite hybrid residual"<<exit(FatalError);
         hybridRelativeResidual.value()=rel;
-        const bool converged=(ab<=absTol || rel<=finalTol) && iter-solveStartIteration >= minimumNewIterations;
+        const bool referenceConverged = rel <= finalTol;
+        const bool callConverged = useCallTol && callRel <= callTol;
+        const bool converged = (ab <= absTol || referenceConverged || callConverged)
+            && iter - solveStartIteration >= minimumNewIterations;
         if(iter%interval==0||converged||iter>=maxOuter) {
             Info<<"Hybrid "<<iter<<' '<<stage;
             Info<<" relative "<<rel<<" absolute "<<ab;
+            if (useCallTol) Info << " callRelative " << callRel;
             if(nativeCFL && stage=="PTC") {
                 if(lastSolveStage=="PTC" && nativeMonitor.lookupOrDefault<label>("timeIndex",-1)==time.timeIndex())
                     Info<<" cflResidual "<<nativeMonitor.get<scalar>("current")
@@ -163,7 +266,14 @@ label DAHisaFoam::solveHybrid()
             }
             Info<<endl;
         }
-        if(converged){status="converged";break;}if(iter>=maxOuter){status="maxIterations";break;}bool running;{Quiet q(!detailed);running=time.run();}if(!running){status="endTime";break;}
+        if (converged)
+        {
+            status = "converged";
+            convergenceReason = referenceConverged ? "referenceRelative"
+                : (callConverged ? "callRelative" : "absolute");
+            break;
+        }
+        if(iter>=maxOuter){status="maxIterations";break;}bool running;{Quiet q(!detailed);running=time.run();}if(!running){status="endTime";break;}
         if(stage=="NK"&&(rel>switchTol||ptcCount<ptcMin)){
             Info<<"Hybrid NK -> PTC: ";
             if(rel>switchTol) Info<<"relative residual "<<rel<<" exceeded nkSwitchTol "<<switchTol;
@@ -205,6 +315,8 @@ label DAHisaFoam::solveHybrid()
     }
     residual(z);{Quiet q(!detailed);time.writeNow();persist(status);}primalFinalTimeIndex_=time.timeIndex();
     Info<<"Hybrid finished: "<<status<<" iteration "<<iter<<" NK iterations "<<nkCount<<endl;
+    if (useCallTol && status == "converged")
+        Info << "Hybrid convergence criterion: " << convergenceReason << endl;
     return status=="converged"?0:1;
 #endif
 }

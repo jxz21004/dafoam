@@ -23,6 +23,7 @@
 #include "pseudotimeControl.H"
 #include "solverModule.H"
 #include "fluxScheme.H"
+#include "HashTable.H"
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -46,6 +47,15 @@ protected:
     bool freestreamCorrected_ = false;
     bool readFreestream(vector& velocity, scalar& pressure, scalar& temperature);
     void correctFreestreamInitialGuess();
+
+    struct HybridReference
+    {
+        scalarList freestream;
+        scalarList scales;
+        scalarList residuals;
+        label globalCells;
+    };
+    HashTable<HybridReference> hybridReferences_;
 
     /// turbulence pointer
     autoPtr<compressible::turbulenceModel> turbulencePtr_;

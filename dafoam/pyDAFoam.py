@@ -117,6 +117,11 @@ class DAOPTION(object):
         self.infChangeCorrectionTol = 1e-12
         self.infChangeCorrectionType = "offset"
 
+        ## Active scenario and per-scenario overrides of the DAHisaFoam hybrid controls.
+        self.hisaHybridScenario = "default"
+        self.hisaHybridScenarios = {}
+        self.hisaHybridCoupling = False
+
         ## State normalization for dRdWT computation. Typically, we set far field value for each state
         ## variable. NOTE: If you forget to set normalization value for a state variable, the adjoint
         ## may not converge or it may be inaccurate! For "phi", use 1.0 to normalization
