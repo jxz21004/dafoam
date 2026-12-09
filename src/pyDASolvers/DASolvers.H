@@ -14,6 +14,9 @@
 #include <petscksp.h>
 #include "Python.h"
 #include "DASolver.H"
+#ifdef CODI_ADR
+#include "DAInputBatch.H"
+#endif
 
 // * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
 
@@ -63,6 +66,12 @@ public:
     /// solve the primal equations
     label solvePrimal()
     {
+        // writePrecision in controlDict also sets the screen print precision, and every new
+        // Time object (e.g., pyOFM's) resets it. So we reset the screen prints to printPrecision
+        // significant digits before each primal solve while the field files keep writePrecision
+        label printPrecision = DASolverPtr_->getDAOption().getOption<label>("printPrecision");
+        Sout.precision(printPrecision);
+        Pout.precision(printPrecision);
         return DASolverPtr_->solvePrimal();
     }
 
@@ -118,6 +127,13 @@ public:
         const double* seed,
         double* product)
     {
+#ifdef CODI_ADR
+        if (inputType == "volCoord")
+        {
+            calcXvJacTVecProduct(DASolverPtr_(), inputName, input, outputName, outputType, seed, product);
+            return;
+        }
+#endif
         DASolverPtr_->calcJacTVecProduct(
             inputName,
             inputType,

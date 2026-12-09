@@ -289,7 +289,7 @@ public:
     }
 
     /// compute dRdWT
-    void calcdRdWT(
+    virtual void calcdRdWT(
         const label isPC,
         Mat dRdWT);
 
@@ -355,7 +355,7 @@ public:
         double* output);
 
     /// run the coloring solver
-    void runColoring();
+    virtual void runColoring();
 
     /// calculate the Jacobian-matrix-transposed and vector product for product = [dOutput/dInput]^T * seed
     void calcJacTVecProduct(
@@ -720,6 +720,9 @@ public:
 
     /// set the primal state init condition based on the primalBC dict
     void setPrimalInitialConditions(const label printInfo = 1);
+
+    /// replace U (and phi) with a potential-flow solution, see the potentialFlowInit option
+    void potentialFlowInit();
 
     /// write the failed mesh to disk
     void writeFailedMesh();
